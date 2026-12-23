@@ -63,7 +63,9 @@ HIGH_RISK_MCCS: frozenset[str] = frozenset({"CRYPTO", "GAMING", "GIFT_CARDS", "W
 @dataclass
 class _AccountState:
     window_1h: deque[tuple[datetime, float]]
+    window_5m: deque[datetime]
     seen_devices: set[str]
+    sum_1h: float = 0.0
     last_country: str | None = None
     last_ts: datetime | None = None
     count_total: int = 0
@@ -72,11 +74,17 @@ class _AccountState:
 
 
 class SlidingWindowFeatureEngine:
-    """Thread-safe O(1)-amortized streaming feature calculator using Welford stats & deques."""
+    """Thread-safe O(1)-amortized streaming feature calculator using Welford stats & deques.
+
+    Each window keeps a running aggregate (count via ``len`` of its own deque, a running sum
+    for the 1h amount window) and only pops expired entries from the left, so every event is
+    appended and evicted at most once per window. Events per account are expected in
+    non-decreasing timestamp order.
+    """
 
     def __init__(self) -> None:
         self._accounts: dict[str, _AccountState] = defaultdict(
-            lambda: _AccountState(window_1h=deque(), seen_devices=set())
+            lambda: _AccountState(window_1h=deque(), window_5m=deque(), seen_devices=set())
         )
         self._lock = threading.Lock()
 
@@ -90,10 +98,15 @@ class SlidingWindowFeatureEngine:
             state = self._accounts[event.account_id]
 
             while state.window_1h and state.window_1h[0][0] < cutoff_1h:
-                state.window_1h.popleft()
+                _, expired_amt = state.window_1h.popleft()
+                state.sum_1h -= expired_amt
+            if not state.window_1h:
+                state.sum_1h = 0.0  # reset float drift whenever the window empties
+            while state.window_5m and state.window_5m[0] < cutoff_5m:
+                state.window_5m.popleft()
 
-            tx_count_5m = sum(1 for item_ts, _ in state.window_1h if item_ts >= cutoff_5m) + 1
-            amount_sum_1h = round(sum(amt for _, amt in state.window_1h) + event.amount_thb, 2)
+            tx_count_5m = len(state.window_5m) + 1
+            amount_sum_1h = round(state.sum_1h + event.amount_thb, 2)
 
             if state.count_total >= 3:
                 variance = state.m2_amount / max(1, state.count_total - 1)
@@ -117,6 +130,8 @@ class SlidingWindowFeatureEngine:
 
             # Update Welford running baseline & bounded sliding state
             state.window_1h.append((ts, event.amount_thb))
+            state.sum_1h += event.amount_thb
+            state.window_5m.append(ts)
             state.seen_devices.add(event.device_id)
             state.last_country = event.country
             state.last_ts = ts

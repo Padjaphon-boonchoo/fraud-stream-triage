@@ -20,7 +20,13 @@ class ProcessedTransaction:
     features: StreamingFeatureVector
     risk: RiskScore
     triage: TriageReport
-    latency_ms: float
+    scoring_latency_ms: float
+    total_latency_ms: float
+
+    @property
+    def latency_ms(self) -> float:
+        """Feature extraction + ML/rule scoring latency (excludes triage and persistence)."""
+        return self.scoring_latency_ms
 
 
 class FraudStreamProcessor:
@@ -28,6 +34,8 @@ class FraudStreamProcessor:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        # Live feature state for wall-clock traffic (/v1/score). Simulated replays must use
+        # their own engine (see new_simulation_engine) so synthetic history never leaks in.
         self._features = SlidingWindowFeatureEngine()
         self._scorer = FraudRiskScorer(
             review_threshold=settings.review_threshold,
@@ -36,6 +44,7 @@ class FraudStreamProcessor:
         self._triage = IncidentTriageService(
             gemini_api_key=settings.gemini_api_key,
             gemini_model=settings.gemini_model,
+            timeout_ms=settings.gemini_timeout_ms,
         )
         self._store = FraudCaseStore(settings.db_path)
 
@@ -49,13 +58,29 @@ class FraudStreamProcessor:
         """Expose validation ROC-AUC, precision, and recall of the fitted ML scorer."""
         return self._scorer.validation_metrics
 
-    def process_event(self, event: TransactionEvent) -> ProcessedTransaction:
-        """Score a single transaction in real time and escalate REVIEW/BLOCK cases."""
+    @staticmethod
+    def new_simulation_engine() -> SlidingWindowFeatureEngine:
+        """Return an isolated feature engine for one simulated replay batch."""
+        return SlidingWindowFeatureEngine()
+
+    def process_event(
+        self,
+        event: TransactionEvent,
+        *,
+        feature_engine: SlidingWindowFeatureEngine | None = None,
+    ) -> ProcessedTransaction:
+        """Score a single transaction and escalate REVIEW/BLOCK cases.
+
+        ``feature_engine`` defaults to the live engine; pass a dedicated engine for simulations.
+        """
+        engine = feature_engine if feature_engine is not None else self._features
         start = time.perf_counter()
-        feats = self._features.extract_and_update(event)
+        feats = engine.extract_and_update(event)
         risk = self._scorer.score(feats)
+        scoring_done = time.perf_counter()
         triage = self._triage.generate_triage(event, feats, risk)
-        latency_ms = round((time.perf_counter() - start) * 1000, 3)
+        scoring_latency_ms = round((scoring_done - start) * 1000, 3)
+        total_latency_ms = round((time.perf_counter() - start) * 1000, 3)
 
         self._store.record_event(
             StoredEvent(
@@ -70,7 +95,7 @@ class FraudStreamProcessor:
                 ml_probability=risk.ml_probability,
                 decision=risk.decision,
                 reason_codes=risk.reason_codes,
-                latency_ms=latency_ms,
+                latency_ms=scoring_latency_ms,
             ),
             recommended_action=triage.recommended_action,
             triage_summary=triage.summary,
@@ -81,5 +106,6 @@ class FraudStreamProcessor:
             features=feats,
             risk=risk,
             triage=triage,
-            latency_ms=latency_ms,
+            scoring_latency_ms=scoring_latency_ms,
+            total_latency_ms=total_latency_ms,
         )

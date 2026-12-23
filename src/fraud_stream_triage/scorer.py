@@ -19,7 +19,10 @@ Decision = Literal["ALLOW", "REVIEW", "BLOCK"]
 
 @dataclass(frozen=True)
 class RiskScore:
-    """Calibrated fraud risk score, decision, and top feature reasons."""
+    """Fraud risk score (ML probability + policy boost), decision, and top feature reasons.
+
+    ``ml_probability`` is the raw (uncalibrated) LogisticRegression output.
+    """
 
     risk_score: float
     ml_probability: float
@@ -28,7 +31,7 @@ class RiskScore:
 
 
 def _generate_training_data(n_samples: int = 1600, seed: int = 42) -> tuple[np.ndarray, np.ndarray]:
-    """Generate deterministic labeled streaming-feature dataset for model calibration."""
+    """Generate a deterministic, synthetic labeled streaming-feature dataset for model fitting."""
     rng = random.Random(seed)
     rows: list[list[float]] = []
     labels: list[int] = []
@@ -78,7 +81,11 @@ def _generate_training_data(n_samples: int = 1600, seed: int = 42) -> tuple[np.n
 
 
 class FraudRiskScorer:
-    """StandardScaler + LogisticRegression scorer combined with policy guardrails."""
+    """StandardScaler + LogisticRegression scorer combined with policy guardrails.
+
+    The model is fitted on synthetic, near-separable data, so its validation metrics are a
+    pipeline sanity check only and say nothing about real-world fraud detection quality.
+    """
 
     def __init__(self, *, review_threshold: float = 0.45, block_threshold: float = 0.78) -> None:
         self._review_threshold = review_threshold

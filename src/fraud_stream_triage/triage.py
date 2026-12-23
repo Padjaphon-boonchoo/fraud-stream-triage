@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
 
 from fraud_stream_triage.features import StreamingFeatureVector, TransactionEvent
 from fraud_stream_triage.scorer import RiskScore
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_GEMINI_TIMEOUT_MS = 8_000
 
 RecommendedAction = Literal["FREEZE_CARD", "STEP_UP_OTP", "MONITOR"]
 
@@ -27,8 +32,24 @@ class TriageReport:
 class IncidentTriageService:
     """Generates concise analyst investigation briefs for REVIEW and BLOCK alerts."""
 
-    def __init__(self, *, gemini_api_key: str | None = None, gemini_model: str = "gemini-2.5-flash") -> None:
-        self._client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
+    def __init__(
+        self,
+        *,
+        gemini_api_key: str | None = None,
+        gemini_model: str = "gemini-2.5-flash",
+        timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+        client: Any | None = None,
+    ) -> None:
+        if client is not None:
+            self._client = client
+        elif gemini_api_key:
+            # Bound every Gemini request so a slow upstream cannot stall the scoring path.
+            self._client = genai.Client(
+                api_key=gemini_api_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
+        else:
+            self._client = None
         self._model = gemini_model
 
     def generate_triage(
@@ -72,8 +93,13 @@ class IncidentTriageService:
                 text = (resp.text or "").strip()
                 if text:
                     return TriageReport(recommended_action=action, summary=text, mode="gemini")
-            except Exception:
-                pass
+            except Exception as exc:  # network, quota, timeout, or SDK errors
+                logger.warning(
+                    "Gemini triage failed for tx %s (%s: %s); using offline brief.",
+                    event.tx_id,
+                    type(exc).__name__,
+                    exc,
+                )
 
         reasons_str = ", ".join(risk.reason_codes)
         summary = (

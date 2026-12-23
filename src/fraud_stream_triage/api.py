@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -56,6 +58,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.processor = processor
 
+    def require_token(
+        authorization: str | None = Header(default=None),
+        x_api_token: str | None = Header(default=None),
+    ) -> None:
+        """Optional bearer-token guard: enforced only when FRAUD_API_TOKEN is configured."""
+        expected = resolved.api_token
+        if not expected:
+            return
+        supplied = x_api_token
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if not supplied or not secrets.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid API token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    protected = [Depends(require_token)]
+
     @app.get("/health", tags=["system"])
     def health() -> dict[str, Any]:
         return {
@@ -64,7 +86,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "model_metrics": processor.model_metrics,
         }
 
-    @app.post("/v1/score", tags=["scoring"])
+    @app.post("/v1/score", tags=["scoring"], dependencies=protected)
     def score_transaction(payload: TransactionRequest) -> dict[str, Any]:
         ts = payload.timestamp or datetime.now(UTC)
         res = processor.process_event(
@@ -86,32 +108,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "reason_codes": list(res.risk.reason_codes),
             "recommended_action": res.triage.recommended_action,
             "triage_summary": res.triage.summary,
-            "latency_ms": res.latency_ms,
+            "scoring_latency_ms": res.scoring_latency_ms,
+            "total_latency_ms": res.total_latency_ms,
         }
 
-    @app.post("/v1/stream/simulate", tags=["streaming"])
+    @app.post("/v1/stream/simulate", tags=["streaming"], dependencies=protected)
     def simulate_stream(payload: SimulateStreamRequest) -> dict[str, Any]:
         batch = generate_stream_batch(
             num_events=payload.num_events,
             attack_scenario=payload.attack_scenario,
         )
-        results = [processor.process_event(ev) for ev in batch]
+        # Simulated events carry a fixed synthetic clock; isolate them from live feature state.
+        sim_engine = processor.new_simulation_engine()
+        results = [processor.process_event(ev, feature_engine=sim_engine) for ev in batch]
         escalated = [r for r in results if r.risk.decision in ("REVIEW", "BLOCK")]
         return {
             "processed": len(results),
             "attack_scenario": payload.attack_scenario,
             "escalated_count": len(escalated),
             "blocked_count": sum(1 for r in results if r.risk.decision == "BLOCK"),
-            "avg_latency_ms": round(sum(r.latency_ms for r in results) / len(results), 3),
+            "avg_scoring_latency_ms": round(sum(r.scoring_latency_ms for r in results) / len(results), 3),
+            "avg_total_latency_ms": round(sum(r.total_latency_ms for r in results) / len(results), 3),
         }
 
-    @app.get("/v1/stream/sse", tags=["streaming"])
+    @app.get("/v1/stream/sse", tags=["streaming"], dependencies=protected)
     async def stream_sse(num_events: int = 12, attack_scenario: AttackScenario = "GEO_HOP") -> StreamingResponse:
         batch = generate_stream_batch(num_events=max(1, min(num_events, 50)), attack_scenario=attack_scenario)
+        sim_engine = processor.new_simulation_engine()
 
         async def event_generator():
             async for ev in iter_async_stream(batch, interval_seconds=0.02):
-                scored = processor.process_event(ev)
+                # Scoring may call Gemini and SQLite (blocking I/O): keep it off the event loop.
+                scored = await asyncio.to_thread(processor.process_event, ev, feature_engine=sim_engine)
                 data = json.dumps(
                     {
                         "tx_id": scored.event.tx_id,
@@ -126,11 +154,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 
-    @app.get("/v1/cases", tags=["triage"])
+    @app.get("/v1/cases", tags=["triage"], dependencies=protected)
     def list_cases(status_filter: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         return processor.store.list_cases(status_filter=status_filter, limit=limit)
 
-    @app.post("/v1/cases/{tx_id}/resolve", tags=["triage"])
+    @app.post("/v1/cases/{tx_id}/resolve", tags=["triage"], dependencies=protected)
     def resolve_case(tx_id: str, payload: ResolveCaseRequest) -> dict[str, str]:
         ok = processor.store.resolve_case(tx_id, payload.status, note=payload.note)
         if not ok:

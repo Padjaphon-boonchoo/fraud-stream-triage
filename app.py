@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from fraud_stream_triage import engine as engine_module
 from fraud_stream_triage.config import Settings
-from fraud_stream_triage.engine import FraudStreamProcessor
 from fraud_stream_triage.stream import AttackScenario, generate_stream_batch
+
+
+@st.cache_resource(show_spinner="Fitting fraud scorer...")
+def get_processor(db_path: str, api_key: str | None) -> engine_module.FraudStreamProcessor:
+    """Build the processor (model fit + DB init) once per DB path / API key, not on every rerun."""
+    settings = Settings.from_env(db_path_override=Path(db_path), api_key_override=api_key)
+    return engine_module.FraudStreamProcessor(settings)
+
 
 st.set_page_config(page_title="Fraud Stream Triage", layout="wide")
 st.title("Real-Time Fraud Stream & AI Triage Monitor")
@@ -23,13 +33,13 @@ with st.sidebar:
         index=0,
     )
     num_events = st.slider("Events in Burst", min_value=10, max_value=60, value=25)
-    settings = Settings.from_env(api_key_override=api_key or None)
-    processor = FraudStreamProcessor(settings)
+    processor = get_processor(str(Settings.from_env().db_path), api_key or None)
 
     if st.button("Stream & Score Batch", type="primary", width="stretch"):
         events = generate_stream_batch(num_events=num_events, attack_scenario=scenario)
+        sim_engine = processor.new_simulation_engine()  # simulated replay never touches live state
         for ev in events:
-            processor.process_event(ev)
+            processor.process_event(ev, feature_engine=sim_engine)
         st.success(f"Scored {len(events)} streaming events ({scenario}).")
 
     st.subheader("Model Validation")
@@ -42,7 +52,7 @@ k1.metric("Events Scored", metrics["total_events"])
 k2.metric("Allowed", metrics["allowed"])
 k3.metric("Review", metrics["reviewed"])
 k4.metric("Blocked", metrics["blocked"])
-k5.metric("Avg Latency", f"{metrics['avg_scoring_latency_ms']:.3f} ms")
+k5.metric("Avg Scoring Latency", f"{metrics['avg_scoring_latency_ms']:.3f} ms")
 
 tab_stream, tab_cases = st.tabs(["Live Event Stream", "Analyst Triage Queue (HITL)"])
 

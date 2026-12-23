@@ -1,4 +1,4 @@
-"""Automated benchmark evaluating ML calibration, attack-burst detection, and scoring latency."""
+"""Synthetic benchmark: ML sanity metrics, attack-burst detection, and scoring/triage latency."""
 
 from __future__ import annotations
 
@@ -45,7 +45,8 @@ def run_benchmark() -> dict[str, object]:
                 "escalated": len(escalated_attacks),
                 "burst_blocked": detected,
                 "max_risk_score": max(s.risk.risk_score for s in attack_events),
-                "avg_latency_ms": round(sum(s.latency_ms for s in scored) / len(scored), 3),
+                "avg_scoring_latency_ms": round(sum(s.scoring_latency_ms for s in scored) / len(scored), 3),
+                "avg_total_latency_ms": round(sum(s.total_latency_ms for s in scored) / len(scored), 3),
             }
 
         model_metrics = processor.model_metrics
